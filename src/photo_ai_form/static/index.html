@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Разбор по фото</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #ffffff; --text: #1d1d1f; --muted: #6b6b70;
+    --line: #e3e1dc; --accent: #2f6f5e; --accent-text: #ffffff; --danger: #b3261e;
+    --radius: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141516; --card: #1e2021; --text: #ececec; --muted: #9a9ca0;
+      --line: #33363a; --accent: #5fb39c; --accent-text: #0e1a16; --danger: #ff8a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 640px; margin: 0 auto; padding: 32px 16px 48px; }
+  h1 { font-size: 28px; line-height: 1.2; margin: 0 0 8px; }
+  .subtitle { color: var(--muted); margin: 0 0 24px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px; margin-bottom: 16px;
+  }
+  label.q { display: block; font-weight: 600; margin-bottom: 6px; }
+  .field { margin-bottom: 18px; }
+  .field:last-child { margin-bottom: 0; }
+  select, textarea, input[type=text] {
+    width: 100%; padding: 10px 12px; font: inherit; color: var(--text);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+  }
+  textarea { min-height: 84px; resize: vertical; }
+  .drop {
+    display: grid; place-items: center; text-align: center; gap: 4px;
+    border: 2px dashed var(--line); border-radius: var(--radius); padding: 24px 12px;
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .drop.over, .drop:hover { border-color: var(--accent); }
+  .drop strong { color: var(--accent); }
+  .hint { color: var(--muted); font-size: 14px; }
+  .thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; margin-top: 12px; }
+  .thumb { position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb button {
+    position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border: 0; border-radius: 50%;
+    background: rgba(0,0,0,.6); color: #fff; cursor: pointer; font-size: 16px; line-height: 26px;
+  }
+  .consent { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; color: var(--muted); }
+  .consent input { margin-top: 3px; width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
+  button.primary {
+    width: 100%; padding: 14px; font: inherit; font-weight: 600; border: 0; border-radius: 12px;
+    background: var(--accent); color: var(--accent-text); cursor: pointer;
+  }
+  button.primary:disabled { opacity: .55; cursor: progress; }
+  .error { color: var(--danger); margin: 12px 0 0; min-height: 1.5em; }
+  .result h3 { margin: 16px 0 6px; font-size: 17px; }
+  .result h3:first-child { margin-top: 0; }
+  .result p { margin: 0 0 10px; }
+  .result ul, .result ol { margin: 0 0 10px; padding-left: 22px; }
+  .result .thumbs { margin: 0 0 16px; }
+  .result .model-info {
+    margin: 16px 0 0; padding-top: 12px; border-top: 1px solid var(--line);
+    color: var(--muted); font-size: 13px;
+  }
+  .spinner {
+    width: 18px; height: 18px; border: 2px solid currentColor; border-right-color: transparent;
+    border-radius: 50%; display: inline-block; vertical-align: -3px; margin-right: 8px;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Загрузка…</h1>
+  <p class="subtitle" id="subtitle"></p>
+
+  <form id="form" novalidate hidden>
+    <div class="card">
+      <label class="q" id="photo-label" for="file">Фото</label>
+      <div class="drop" id="drop" tabindex="0" role="button">
+        <div><strong>Выберите фото</strong> или перетащите сюда</div>
+        <div class="hint" id="photo-hint"></div>
+      </div>
+      <input type="file" id="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+      <div class="thumbs" id="thumbs"></div>
+    </div>
+
+    <div class="card" id="questions"></div>
+
+    <div class="card">
+      <label class="consent"><input type="checkbox" id="consent"><span id="consent-text"></span></label>
+    </div>
+
+    <button class="primary" id="submit" type="submit">Отправить</button>
+    <p class="error" id="error" role="alert"></p>
+  </form>
+
+  <div class="card result" id="result" hidden aria-live="polite"></div>
+  <button class="primary" id="again" type="button" hidden>Новый разбор</button>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let scenario = null;
+let files = [];
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+// Мини-markdown: заголовки, списки, **жирный**, `код`. Текст экранируется до разметки.
+function renderMarkdown(md) {
+  const inline = (s) => escapeHtml(s)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/`(.+?)`/g, "<code>$1</code>");
+  const out = [];
+  let list = null;
+  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  for (const raw of md.split(/\r?\n/)) {
+    const line = raw.trim();
+    let m;
+    if (!line) { closeList(); continue; }
+    if ((m = line.match(/^#{1,6}\s+(.*)$/))) { closeList(); out.push(`<h3>${inline(m[1])}</h3>`); }
+    else if ((m = line.match(/^[-*•]\s+(.*)$/))) {
+      if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; }
+      out.push(`<li>${inline(m[1])}</li>`);
+    } else if ((m = line.match(/^\d+[.)]\s+(.*)$/))) {
+      if (list !== "ol") { closeList(); out.push("<ol>"); list = "ol"; }
+      out.push(`<li>${inline(m[1])}</li>`);
+    } else { closeList(); out.push(`<p>${inline(line)}</p>`); }
+  }
+  closeList();
+  return out.join("");
+}
+
+function buildQuestions() {
+  const box = $("questions");
+  for (const q of scenario.questions) {
+    const wrap = document.createElement("div");
+    wrap.className = "field";
+    const label = document.createElement("label");
+    label.className = "q";
+    label.htmlFor = `q-${q.id}`;
+    label.textContent = q.label + (q.required ? "" : " (необязательно)");
+    let input;
+    if (q.type === "select") {
+      input = document.createElement("select");
+      input.append(new Option("Выберите…", ""));
+      q.options.forEach((o) => input.append(new Option(o, o)));
+    } else {
+      input = document.createElement(q.type === "textarea" ? "textarea" : "input");
+      if (q.type === "text") input.type = "text";
+      input.placeholder = q.placeholder || "";
+      input.maxLength = 1000;
+    }
+    input.id = `q-${q.id}`;
+    input.name = q.id;
+    wrap.append(label, input);
+    box.append(wrap);
+  }
+}
+
+function renderThumbs() {
+  const box = $("thumbs");
+  box.replaceChildren();
+  files.forEach((f, i) => {
+    const t = document.createElement("div");
+    t.className = "thumb";
+    const img = document.createElement("img");
+    img.src = URL.createObjectURL(f);
+    img.alt = f.name;
+    img.onload = () => URL.revokeObjectURL(img.src);
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "×";
+    del.setAttribute("aria-label", "Убрать фото");
+    del.onclick = () => { files.splice(i, 1); renderThumbs(); };
+    t.append(img, del);
+    box.append(t);
+  });
+}
+
+function addFiles(list) {
+  const err = [];
+  for (const f of list) {
+    if (!/^image\/(jpeg|png|webp)$/.test(f.type)) { err.push(`${f.name}: нужен JPG, PNG или WEBP`); continue; }
+    if (f.size > scenario.max_photo_mb * 1024 * 1024) { err.push(`${f.name}: больше ${scenario.max_photo_mb} МБ`); continue; }
+    if (files.length >= scenario.max_photos) { err.push(`Не больше ${scenario.max_photos} фото`); break; }
+    files.push(f);
+  }
+  $("error").textContent = err.join(". ");
+  renderThumbs();
+}
+
+function collectAnswers() {
+  const answers = {};
+  for (const q of scenario.questions) {
+    const v = $(`q-${q.id}`).value.trim();
+    if (q.required && !v) throw new Error(`Заполните: «${q.label}»`);
+    if (v) answers[q.id] = v;
+  }
+  return answers;
+}
+
+function usedPhotos() {
+  const box = document.createElement("div");
+  box.className = "thumbs";
+  files.forEach((f, i) => {
+    const t = document.createElement("div");
+    t.className = "thumb";
+    const img = document.createElement("img");
+    img.src = URL.createObjectURL(f);
+    img.alt = `Фото ${i + 1}`;
+    img.onload = () => URL.revokeObjectURL(img.src);
+    t.append(img);
+    box.append(t);
+  });
+  return box;
+}
+
+function modelInfo(info) {
+  const parts = [`Модель: ${info.model}${info.fallback ? " (запасная)" : ""}`, `${info.seconds} с`];
+  if (info.input_tokens != null) parts.push(`токены: ${info.input_tokens} → ${info.output_tokens}`);
+  const p = document.createElement("p");
+  p.className = "model-info";
+  p.textContent = parts.join(" · ");
+  return p;
+}
+
+async function submit(e) {
+  e.preventDefault();
+  $("error").textContent = "";
+  try {
+    if (!files.length) throw new Error("Прикрепите хотя бы одно фото");
+    const answers = collectAnswers();
+    if (!$("consent").checked) throw new Error("Нужно согласие на обработку данных");
+
+    const body = new FormData();
+    files.forEach((f) => body.append("photos", f, f.name));
+    body.append("answers", JSON.stringify(answers));
+    body.append("consent", "true");
+
+    const btn = $("submit");
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span>ИИ смотрит фото…';
+    const resp = await fetch("api/analyze", { method: "POST", body });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Ошибка сервера, попробуйте ещё раз");
+
+    $("result").innerHTML = renderMarkdown(data.result);
+    $("result").prepend(usedPhotos());
+    if (data.info) $("result").append(modelInfo(data.info));
+    $("form").hidden = true;
+    $("result").hidden = false;
+    $("again").hidden = false;
+    $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (err) {
+    $("error").textContent = err.message;
+  } finally {
+    $("submit").disabled = false;
+    $("submit").textContent = scenario.submit_label;
+  }
+}
+
+async function init() {
+  try {
+    const resp = await fetch("api/scenario");
+    scenario = await resp.json();
+  } catch {
+    $("title").textContent = "Не удалось загрузить страницу";
+    return;
+  }
+  document.title = scenario.title;
+  $("title").textContent = scenario.title;
+  $("subtitle").textContent = scenario.subtitle;
+  $("photo-label").textContent = scenario.photo_label;
+  $("photo-hint").textContent = scenario.photo_hint;
+  $("consent-text").textContent = scenario.consent_text;
+  $("submit").textContent = scenario.submit_label;
+  buildQuestions();
+  $("form").hidden = false;
+
+  const drop = $("drop"), input = $("file");
+  drop.onclick = () => input.click();
+  drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); } };
+  input.onchange = () => { addFiles(input.files); input.value = ""; };
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); addFiles(e.dataTransfer.files); };
+  $("form").onsubmit = submit;
+  $("again").onclick = () => {
+    $("result").hidden = true; $("again").hidden = true; $("form").hidden = false;
+    files = []; renderThumbs(); window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+}
+
+init();
+</script>
+</body>
+</html>

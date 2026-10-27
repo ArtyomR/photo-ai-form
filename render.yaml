@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: photo-ai-form
+    runtime: python
+    plan: free
+    buildCommand: pip install uv && uv sync --frozen --no-dev
+    startCommand: uv run --no-sync photo-ai-form
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: HOST
+        value: 0.0.0.0
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"
+      - key: LLM_PROVIDER
+        value: openrouter
+      # Секреты вводятся в панели Render при создании сервиса, в репозиторий не попадают
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GIGACHAT_CREDENTIALS
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false

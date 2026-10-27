@@ -1,0 +1,145 @@
+import asyncio
+import json
+import logging
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
+
+from photo_ai_form.images import ImageError, normalize_image
+from photo_ai_form.notify import notify_owner
+from photo_ai_form.providers import ProviderError, VisionProvider, build_provider
+from photo_ai_form.scenario import AnswersError, format_answers, load_scenario, validate_answers
+from photo_ai_form.settings import Settings, get_settings
+
+logger = logging.getLogger(__name__)
+STATIC = Path(__file__).parent / "static"
+
+
+class RateLimiter:
+    """Простой лимит запросов с одного IP в час (в памяти процесса)."""
+
+    def __init__(self, per_hour: int) -> None:
+        self.per_hour = per_hour
+        self.hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        q = self.hits[key]
+        while q and now - q[0] > 3600:
+            q.popleft()
+        if len(q) >= self.per_hour:
+            return False
+        q.append(now)
+        return True
+
+
+def create_app(settings: Settings | None = None, provider: VisionProvider | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    scenario, prompt = load_scenario(settings.config_dir)
+    provider = provider or build_provider(settings)
+    limiter = RateLimiter(settings.rate_limit_per_hour)
+    max_bytes = settings.max_photo_mb * 1024 * 1024
+
+    app = FastAPI(title=scenario.title, docs_url=None, redoc_url=None)
+    background: set[asyncio.Task[None]] = set()
+
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "provider": provider.name}
+
+    @app.get("/api/scenario")
+    async def get_scenario() -> dict[str, object]:
+        return {
+            **scenario.model_dump(),
+            "max_photos": settings.max_photos,
+            "max_photo_mb": settings.max_photo_mb,
+        }
+
+    @app.post("/api/analyze")
+    async def analyze(
+        request: Request,
+        photos: Annotated[list[UploadFile], File()],
+        answers: Annotated[str, Form()],
+        consent: Annotated[bool, Form()] = False,
+    ) -> dict[str, object]:
+        if not consent:
+            raise HTTPException(400, "Нужно согласие на обработку данных")
+        if not limiter.allow(request.client.host if request.client else "?"):
+            raise HTTPException(429, "Слишком много запросов, попробуйте через час")
+        if not 1 <= len(photos) <= settings.max_photos:
+            raise HTTPException(400, f"Прикрепите от 1 до {settings.max_photos} фото")
+        try:
+            raw = json.loads(answers)
+            if not isinstance(raw, dict):
+                raise AnswersError("Некорректные ответы")
+            clean = validate_answers(scenario, raw)
+        except (json.JSONDecodeError, AnswersError) as e:
+            msg = str(e) if isinstance(e, AnswersError) else "Некорректные ответы"
+            raise HTTPException(400, msg) from e
+
+        images: list[bytes] = []
+        for photo in photos:
+            if photo.size is not None and photo.size > max_bytes:
+                raise HTTPException(413, f"Фото больше {settings.max_photo_mb} МБ")
+            data = await photo.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise HTTPException(413, f"Фото больше {settings.max_photo_mb} МБ")
+            try:
+                images.append(
+                    await asyncio.to_thread(normalize_image, data, settings.image_max_side)
+                )
+            except ImageError as e:
+                raise HTTPException(400, f"{photo.filename}: {e}") from e
+
+        answers_text = format_answers(scenario, clean)
+        started = time.monotonic()
+        try:
+            analysis = await provider.analyze(prompt, answers_text, images)
+        except ProviderError as e:
+            logger.error("analyze: %s", e)
+            raise HTTPException(502, "ИИ сейчас недоступен, попробуйте через минуту") from e
+        info = {
+            "provider": provider.name,
+            "model": analysis.model,
+            "fallback": analysis.fallback,
+            "seconds": round(time.monotonic() - started, 1),
+            "input_tokens": analysis.input_tokens,
+            "output_tokens": analysis.output_tokens,
+            "photos": len(images),
+        }
+        logger.info("analyze: %s", info)
+
+        task = asyncio.create_task(notify_owner(settings, answers_text, analysis.text, info))
+        background.add(task)
+        task.add_done_callback(background.discard)
+        return {"result": analysis.text, "info": info}
+
+    return app
+
+
+def run() -> None:
+    import uvicorn
+
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    settings = get_settings()
+    uvicorn.run(
+        create_app(settings),
+        host=settings.host,
+        port=settings.port,
+        proxy_headers=True,
+        forwarded_allow_ips=settings.forwarded_allow_ips,
+    )
+
+
+if __name__ == "__main__":
+    run()
