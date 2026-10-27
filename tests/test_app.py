@@ -114,7 +114,33 @@ def test_rate_limit() -> None:
     app = create_app(Settings(_env_file=None, rate_limit_per_hour=1), RecordingProvider())
     c = TestClient(app)
     assert post(c).status_code == 200
-    assert post(c).status_code == 429
+    r = post(c)
+    assert r.status_code == 429 and "мин" in r.json()["detail"]
+    q = c.get("/api/quota").json()
+    assert q["remaining"] == 0 and 0 < q["reset_in"] <= 3601
+
+
+def test_default_limit_is_five() -> None:
+    assert Settings(_env_file=None).rate_limit_per_hour == 5
+
+
+def test_quota_counts_down() -> None:
+    c = TestClient(create_app(Settings(_env_file=None, rate_limit_per_hour=5), RecordingProvider()))
+    assert c.get("/api/quota").json() == {"limit": 5, "remaining": 5, "reset_in": 0}
+    assert post(c).json()["quota"]["remaining"] == 4
+    assert c.get("/api/quota").json()["remaining"] == 4
+
+
+def test_failed_requests_do_not_spend_quota() -> None:
+    c = TestClient(create_app(Settings(_env_file=None, rate_limit_per_hour=1), RecordingProvider()))
+    assert post(c, consent="false").status_code == 400
+    assert post(c, answers={"room": "Гостиная"}).status_code == 400
+    assert c.get("/api/quota").json()["remaining"] == 1
+
+    c = TestClient(create_app(Settings(_env_file=None, rate_limit_per_hour=1),
+                              RecordingProvider(fail=True)))
+    assert post(c).status_code == 502
+    assert c.get("/api/quota").json()["remaining"] == 1
 
 
 def test_normalize_strips_exif_and_converts() -> None:

@@ -58,6 +58,13 @@
     background: var(--accent); color: var(--accent-text); cursor: pointer;
   }
   button.primary:disabled { opacity: .55; cursor: progress; }
+  .quota {
+    margin: 0 0 16px; padding: 12px 16px; border-radius: 12px; font-size: 14px;
+    border: 1px solid var(--line); background: var(--card); color: var(--muted);
+  }
+  .quota strong { color: var(--text); }
+  .quota.empty { border-color: var(--danger); color: var(--danger); }
+  .quota.empty strong { color: var(--danger); }
   .error { color: var(--danger); margin: 12px 0 0; min-height: 1.5em; }
   .result h3 { margin: 16px 0 6px; font-size: 17px; }
   .result h3:first-child { margin-top: 0; }
@@ -81,6 +88,8 @@
 <main>
   <h1 id="title">Загрузка…</h1>
   <p class="subtitle" id="subtitle"></p>
+
+  <p class="quota" id="quota" role="status" hidden></p>
 
   <form id="form" novalidate hidden>
     <div class="card">
@@ -235,6 +244,40 @@ function modelInfo(info) {
   return p;
 }
 
+function pluralTries(n) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return "попытка";
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "попытки";
+  return "попыток";
+}
+
+let quotaTimer = null;
+
+function renderQuota(q) {
+  const box = $("quota");
+  clearTimeout(quotaTimer);
+  box.hidden = false;
+  box.classList.toggle("empty", q.remaining === 0);
+  if (q.remaining > 0) {
+    box.innerHTML = `Не больше ${q.limit} разборов в час с одного устройства. `
+      + `Осталось: <strong>${q.remaining} ${pluralTries(q.remaining)}</strong>.`;
+  } else {
+    const minutes = Math.max(1, Math.round(q.reset_in / 60));
+    box.innerHTML = `Лимит ${q.limit} разборов в час исчерпан. `
+      + `Следующая попытка — <strong>через ${minutes} мин.</strong>`;
+    // Обновляем, когда освободится попытка
+    quotaTimer = setTimeout(loadQuota, (q.reset_in + 1) * 1000);
+  }
+  $("submit").disabled = q.remaining === 0;
+}
+
+async function loadQuota() {
+  try {
+    const resp = await fetch("api/quota");
+    if (resp.ok) renderQuota(await resp.json());
+  } catch { /* плашка просто не обновится */ }
+}
+
 async function submit(e) {
   e.preventDefault();
   $("error").textContent = "";
@@ -253,11 +296,13 @@ async function submit(e) {
     btn.innerHTML = '<span class="spinner"></span>ИИ смотрит фото…';
     const resp = await fetch("api/analyze", { method: "POST", body });
     const data = await resp.json().catch(() => ({}));
+    if (resp.status === 429) loadQuota();
     if (!resp.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Ошибка сервера, попробуйте ещё раз");
 
     $("result").innerHTML = renderMarkdown(data.result);
     $("result").prepend(usedPhotos());
     if (data.info) $("result").append(modelInfo(data.info));
+    if (data.quota) renderQuota(data.quota);
     $("form").hidden = true;
     $("result").hidden = false;
     $("again").hidden = false;
@@ -265,7 +310,7 @@ async function submit(e) {
   } catch (err) {
     $("error").textContent = err.message;
   } finally {
-    $("submit").disabled = false;
+    $("submit").disabled = $("quota").classList.contains("empty");
     $("submit").textContent = scenario.submit_label;
   }
 }
@@ -287,6 +332,7 @@ async function init() {
   $("submit").textContent = scenario.submit_label;
   buildQuestions();
   $("form").hidden = false;
+  loadQuota();
 
   const drop = $("drop"), input = $("file");
   drop.onclick = () => input.click();

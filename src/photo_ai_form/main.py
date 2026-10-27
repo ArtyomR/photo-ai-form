@@ -26,15 +26,32 @@ class RateLimiter:
         self.per_hour = per_hour
         self.hits: dict[str, deque[float]] = defaultdict(deque)
 
-    def allow(self, key: str) -> bool:
+    def _recent(self, key: str) -> deque[float]:
         now = time.monotonic()
         q = self.hits[key]
         while q and now - q[0] > 3600:
             q.popleft()
-        if len(q) >= self.per_hour:
+        return q
+
+    def remaining(self, key: str) -> int:
+        return max(0, self.per_hour - len(self._recent(key)))
+
+    def reset_in(self, key: str) -> int:
+        """Через сколько секунд освободится ближайшая попытка (0 — уже есть)."""
+        q = self._recent(key)
+        if len(q) < self.per_hour:
+            return 0
+        return max(1, int(3600 - (time.monotonic() - q[0])) + 1)
+
+    def allow(self, key: str) -> bool:
+        if not self.remaining(key):
             return False
-        q.append(now)
+        self.hits[key].append(time.monotonic())
         return True
+
+    def refund(self, key: str) -> None:
+        if self.hits[key]:
+            self.hits[key].pop()
 
 
 def create_app(settings: Settings | None = None, provider: VisionProvider | None = None) -> FastAPI:
@@ -55,6 +72,27 @@ def create_app(settings: Settings | None = None, provider: VisionProvider | None
     async def health() -> dict[str, str]:
         return {"status": "ok", "provider": provider.name}
 
+    def client_ip(request: Request) -> str:
+        return request.client.host if request.client else "?"
+
+    def quota(ip: str) -> dict[str, int]:
+        return {
+            "limit": limiter.per_hour,
+            "remaining": limiter.remaining(ip),
+            "reset_in": limiter.reset_in(ip),
+        }
+
+    def limit_error(ip: str) -> HTTPException:
+        minutes = max(1, round(limiter.reset_in(ip) / 60))
+        return HTTPException(
+            429,
+            f"Лимит {limiter.per_hour} разборов в час исчерпан, следующий — через {minutes} мин.",
+        )
+
+    @app.get("/api/quota")
+    async def get_quota(request: Request) -> dict[str, int]:
+        return quota(client_ip(request))
+
     @app.get("/api/scenario")
     async def get_scenario() -> dict[str, object]:
         return {
@@ -72,8 +110,9 @@ def create_app(settings: Settings | None = None, provider: VisionProvider | None
     ) -> dict[str, object]:
         if not consent:
             raise HTTPException(400, "Нужно согласие на обработку данных")
-        if not limiter.allow(request.client.host if request.client else "?"):
-            raise HTTPException(429, "Слишком много запросов, попробуйте через час")
+        ip = client_ip(request)
+        if not limiter.remaining(ip):
+            raise limit_error(ip)
         if not 1 <= len(photos) <= settings.max_photos:
             raise HTTPException(400, f"Прикрепите от 1 до {settings.max_photos} фото")
         try:
@@ -100,11 +139,15 @@ def create_app(settings: Settings | None = None, provider: VisionProvider | None
                 raise HTTPException(400, f"{photo.filename}: {e}") from e
 
         answers_text = format_answers(scenario, clean)
+        # Попытку списываем только за запрос, дошедший до ИИ
+        if not limiter.allow(ip):
+            raise limit_error(ip)
         started = time.monotonic()
         try:
             analysis = await provider.analyze(prompt, answers_text, images)
         except ProviderError as e:
             logger.error("analyze: %s", e)
+            limiter.refund(ip)
             raise HTTPException(502, "ИИ сейчас недоступен, попробуйте через минуту") from e
         info = {
             "provider": provider.name,
@@ -120,7 +163,7 @@ def create_app(settings: Settings | None = None, provider: VisionProvider | None
         task = asyncio.create_task(notify_owner(settings, answers_text, analysis.text, info))
         background.add(task)
         task.add_done_callback(background.discard)
-        return {"result": analysis.text, "info": info}
+        return {"result": analysis.text, "info": info, "quota": quota(ip)}
 
     return app
 

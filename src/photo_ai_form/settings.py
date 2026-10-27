@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     max_photos: int = 3
     max_photo_mb: int = 10
     image_max_side: int = 1280
-    rate_limit_per_hour: int = 20
+    rate_limit_per_hour: int = 5
 
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
