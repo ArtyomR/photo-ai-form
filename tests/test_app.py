@@ -8,6 +8,7 @@ from PIL import Image
 
 from photo_ai_form.images import ImageError, normalize_image
 from photo_ai_form.main import create_app
+from photo_ai_form.notify import describe_device, describe_source
 from photo_ai_form.providers import Analysis, OpenRouterProvider, ProviderError
 from photo_ai_form.settings import Settings
 
@@ -62,6 +63,21 @@ def test_scenario_has_questions_and_no_prompt(client: TestClient) -> None:
 def test_index_served(client: TestClient) -> None:
     r = client.get("/")
     assert r.status_code == 200 and "<form" in r.text
+
+
+def test_describe_device() -> None:
+    iphone = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
+              "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1")
+    chrome = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+    assert describe_device(iphone) == "iPhone, Safari"
+    assert describe_device(chrome) == "Windows, Chrome"
+    assert describe_device("TelegramBot (like TwitterBot)").startswith("🤖")
+
+
+def test_describe_source() -> None:
+    assert describe_source("", "") == "напрямую"
+    assert describe_source("https://t.me/some", "utm_source=tg") == "t.me · utm_source=tg"
 
 
 def test_analyze_ok(client: TestClient, provider: RecordingProvider) -> None:

@@ -3,14 +3,15 @@ import json
 import logging
 import time
 from collections import defaultdict, deque
+from collections.abc import Coroutine
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from photo_ai_form.images import ImageError, normalize_image
-from photo_ai_form.notify import notify_owner
+from photo_ai_form.notify import notify_click, notify_owner, notify_visit
 from photo_ai_form.providers import ProviderError, VisionProvider, build_provider
 from photo_ai_form.scenario import AnswersError, format_answers, load_scenario, validate_answers
 from photo_ai_form.settings import Settings, get_settings
@@ -64,16 +65,31 @@ def create_app(settings: Settings | None = None, provider: VisionProvider | None
     app = FastAPI(title=scenario.title, docs_url=None, redoc_url=None)
     background: set[asyncio.Task[None]] = set()
 
+    def fire(coro: Coroutine[Any, Any, None]) -> None:
+        """Уведомление в фоне, чтобы не задерживать ответ."""
+        task = asyncio.create_task(coro)
+        background.add(task)
+        task.add_done_callback(background.discard)
+
+    def client_ip(request: Request) -> str:
+        return request.client.host if request.client else "?"
+
     @app.get("/", include_in_schema=False)
-    async def index() -> FileResponse:
+    async def index(request: Request) -> FileResponse:
+        fire(
+            notify_visit(
+                settings,
+                client_ip(request),
+                request.headers.get("user-agent", ""),
+                request.headers.get("referer", ""),
+                str(request.query_params),
+            )
+        )
         return FileResponse(STATIC / "index.html")
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "provider": provider.name}
-
-    def client_ip(request: Request) -> str:
-        return request.client.host if request.client else "?"
 
     def quota(ip: str) -> dict[str, int]:
         return {
@@ -108,9 +124,10 @@ def create_app(settings: Settings | None = None, provider: VisionProvider | None
         answers: Annotated[str, Form()],
         consent: Annotated[bool, Form()] = False,
     ) -> dict[str, object]:
+        ip = client_ip(request)
+        fire(notify_click(settings, ip, request.headers.get("user-agent", ""), len(photos)))
         if not consent:
             raise HTTPException(400, "Нужно согласие на обработку данных")
-        ip = client_ip(request)
         if not limiter.remaining(ip):
             raise limit_error(ip)
         if not 1 <= len(photos) <= settings.max_photos:
@@ -160,9 +177,7 @@ def create_app(settings: Settings | None = None, provider: VisionProvider | None
         }
         logger.info("analyze: %s", info)
 
-        task = asyncio.create_task(notify_owner(settings, answers_text, analysis.text, info))
-        background.add(task)
-        task.add_done_callback(background.discard)
+        fire(notify_owner(settings, answers_text, analysis.text, info))
         return {"result": analysis.text, "info": info, "quota": quota(ip)}
 
     return app
